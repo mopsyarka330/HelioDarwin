@@ -1,0 +1,158 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -36,6 +36,7 @@
+  */
+ #include "SweetSurface.h"
+ #include "SweetBoard.h"
++#include <IOKit/IOLib.h>
+ #include <kern/clock.h>
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+@@ -79,12 +80,6 @@
+ extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ 
+-static volatile uint32_t *sMtkDsi = NULL;
+-static volatile uint32_t *sMtkMutex = NULL;
+-static volatile UInt32 sMtkPushActive;
+-static uint64_t sMtkBusySince;
+-static uint32_t sMtkRecoveries;
+-
+ static uint32_t
+ mtk_display_read(volatile uint32_t *base, uint32_t offset)
+ {
+@@ -101,55 +96,54 @@
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
++/* X678B-only kernel. LK owns NT37703 video timing, DSC and PHY.
++ * Publish completed copies without resetting DSI or triggering CMD mode. */
+ static void
+ mtk_dsi_push_hw(void)
+ {
+-	/* The panic console must never wait for another display caller. */
+-	if (!OSCompareAndSwap(0, 1, &sMtkPushActive)) {
+-		return;
+-	}
+-	if (sMtkDsi == NULL) {
+-		sMtkDsi = (volatile uint32_t *)ml_io_map(0x14013000, 0x1000);
+-	}
+-	if (sMtkMutex == NULL) {
+-		sMtkMutex = (volatile uint32_t *)ml_io_map(0x14001000, 0x1000);
+-	}
+-	if (sMtkDsi != NULL && sMtkMutex != NULL) {
+-		uint32_t status = sMtkDsi[0x0c / 4];
+-		if ((status & (1u << 31)) != 0) {
+-			uint64_t now, timeout;
+-			clock_get_uptime(&now);
+-			clock_interval_to_absolutetime_interval(100, NSEC_PER_MSEC, &timeout);
+-			if (sMtkBusySince == 0) {
+-				sMtkBusySince = now;
+-			} else if (now - sMtkBusySince >= timeout) {
+-				/* Vendor wait-for-IRQ timeout recovery enables and resets DSI. */
+-				uint32_t control = sMtkDsi[0x10 / 4] | 2u;
+-				mtk_display_write(sMtkDsi, 0x10, control | 1u);
+-				mtk_display_write(sMtkDsi, 0x10, control & ~1u);
+-				sMtkBusySince = now;
+-				sMtkRecoveries++;
+-				status = sMtkDsi[0x0c / 4];
+-			}
+-		}
+-		if ((status & (1u << 31)) != 0) {
+-			OSMemoryBarrier();
+-			sMtkPushActive = 0;
+-			return;
+-		}
+-		sMtkBusySince = 0;
+-		/* Match the vendor command-mode trigger: mutex, engine reset, start.
+-		 * Rewriting START while BUSY can interrupt an in-flight frame. */
+-		mtk_display_write(sMtkMutex, 0x20, 0);
+-		mtk_display_write(sMtkMutex, 0x20, 1);
+-		uint32_t control = sMtkDsi[0x10 / 4];
+-		mtk_display_write(sMtkDsi, 0x10, control | 1u);
+-		mtk_display_write(sMtkDsi, 0x10, control & ~1u);
+-		mtk_display_write(sMtkDsi, 0x00, 0);
+-		mtk_display_write(sMtkDsi, 0x00, 1);
+-	}
+ 	OSMemoryBarrier();
+-	sMtkPushActive = 0;
++}
++
++static bool
++x678b_video_ok(uint32_t mode, uint32_t lines, uint32_t src, uint32_t addr,
++    uint32_t size, uint32_t pitch, uint32_t pos, uint64_t phys)
++{
++	return (mode & 3u) == 1u && lines == 2400 && (src & 15u) == 2u &&
++	    addr == phys && phys == 0xfeabe000ULL && size == ((2400u << 16) | 1080u) &&
++	    (pitch & 65535u) == 4320u && pos == 0;
++}
++
++static bool
++x678b_scanout(uint64_t phys)
++{
++	DTEntry root;
++	const void *prop;
++	unsigned int len;
++	if (SecureDTLookupEntry(NULL, "/", &root) != kSuccess ||
++	    SecureDTGetProperty(root, "compatible", &prop, &len) != kSuccess ||
++	    !sweet_strlist_has((const char *)prop, len, "infinix,x678b")) {
++		return false;
++	}
++	volatile uint32_t *dsi = (volatile uint32_t *)ml_io_map(0x14013000, 4096);
++	volatile uint32_t *ovl = (volatile uint32_t *)ml_io_map(0x14005000, 4096);
++	if (!dsi || !ovl) {
++		return false;
++	}
++	for (unsigned i = 0; i < 2; ++i) {
++		uint32_t mode = mtk_display_read(dsi, 0x14);
++		uint32_t lines = mtk_display_read(dsi, 0x2c);
++		uint32_t src = mtk_display_read(ovl, 0x2c);
++		uint32_t addr = mtk_display_read(ovl, 0xf60);
++		uint32_t size = mtk_display_read(ovl, 0x58);
++		uint32_t pitch = mtk_display_read(ovl, 0x64);
++		uint32_t pos = mtk_display_read(ovl, 0x5c);
++		IOLog("X678B DSI mode=%x lines=%u OVL0 src=%x L1=%x size=%x pitch=%x pos=%x\n",
++		    mode, lines, src, addr, size, pitch, pos);
++		if (!x678b_video_ok(mode, lines, src, addr, size, pitch, pos, phys)) {
++			return false;
++		}
++	}
++	return true;
+ }
+ 
+ #if defined(SWEET)
+@@ -578,7 +572,8 @@
+ 	fWidth = (uint32_t)video.v_width;
+ 	fHeight = (uint32_t)video.v_height;
+ 	fRowBytes = (uint32_t)video.v_rowBytes;
+-	if (fPhys == 0 || fWidth == 0 || fHeight == 0 || fRowBytes < fWidth * 4) {
++	if (!sweet_board_x676c() || fWidth != 1080 || fHeight != 2400 ||
++	    fRowBytes != 4320 || !x678b_scanout(fPhys)) {
+ 		IOLog("SWEET FB: no boot framebuffer\n");
+ 		stopWatchdog();
+ 		return false;
+@@ -638,9 +633,7 @@
+ 	if (sweet_board_x676c()) {
+ 		fMtkDsi = (volatile uint32_t *)ml_io_map(0x14013000, 0x1000);
+ 		fMtkMutex = (volatile uint32_t *)ml_io_map(0x14001000, 0x1000);
+-		sMtkDsi = fMtkDsi;
+-		sMtkMutex = fMtkMutex;
+-		IOLog("SWEET FB: MT6789 DSI0 (0x14013000) and MUTEX0 (0x14001000) mapped for HW scanout\n");
++		IOLog("X678B NT37703 video handoff accepted\n");
+ 	} else {
+ 		fVig0 = (volatile uint32_t *)ml_io_map(0x05e05000, 0x1000);
+ 		fCtl0 = (volatile uint32_t *)ml_io_map(0x05e02000, 0x1000);
+@@ -1340,11 +1333,11 @@
+ 	static volatile uint32_t *ovl = NULL, *ovl2 = NULL;
+ 	if (ovl == NULL) ovl = (volatile uint32_t *)ml_io_map(0x14005000, 0x1000);
+ 	if (ovl2 == NULL) ovl2 = (volatile uint32_t *)ml_io_map(0x14006000, 0x1000);
+-	IOLog("SWEET FB TRACE: frame %u panel 0x%llx hash 0x%08x DSI start 0x%x inten 0x%x intsta 0x%x cmdq 0x%x mutex 0x%x recoveries %u\n",
++	IOLog("SWEET FB TRACE: frame %u panel 0x%llx hash 0x%08x DSI start 0x%x inten 0x%x intsta 0x%x cmdq 0x%x mutex 0x%x video handoff\n",
+ 	    frame, fPhys, sweet_fb_sample_hash((const uint8_t *)fPixels, fWidth, fHeight, fRowBytes),
+ 	    fMtkDsi ? fMtkDsi[0] : 0, fMtkDsi ? fMtkDsi[1] : 0,
+ 	    fMtkDsi ? fMtkDsi[3] : 0, fMtkDsi ? fMtkDsi[0xd00 / 4] : 0,
+-	    fMtkMutex ? fMtkMutex[0x20 / 4] : 0, sMtkRecoveries);
++	    fMtkMutex ? fMtkMutex[0x20 / 4] : 0);
+ 	if (ovl != NULL && ovl2 != NULL) {
+ 		IOLog("SWEET FB TRACE: OVL src 0x%x L0 0x%x/%u L1 0x%x/%u; OVL2 src 0x%x L0 0x%x/%u\n",
+ 		    ovl[0x2c / 4], ovl[0xf40 / 4], ovl[0x44 / 4], ovl[0xf60 / 4], ovl[0x64 / 4],
