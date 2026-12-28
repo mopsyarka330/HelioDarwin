@@ -39,13 +39,27 @@
  }
 --- a/bsd/dev/memdev.c
 +++ b/bsd/dev/memdev.c
-@@ -157,6 +157,35 @@
+@@ -157,6 +157,49 @@
  	.d_type       = D_DISK,
  };
  
 +#if defined(__arm64__)
 +#include <sys/systm.h>
 +extern int x678b_display_row(const uint32_t *);
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++static vm_offset_t xd_keypad;
++static int
++xd_read(__unused dev_t dev, struct uio *uio, __unused int flags)
++{
++	if (!xd_keypad || uio_resid(uio) != 1) {
++		return EINVAL;
++	}
++	/* X678B hw-init-map 115,114. Read only the two volume bits. */
++	uint16_t raw = *(volatile uint16_t *)(xd_keypad + 4);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	uint8_t keys = (uint8_t)(~raw & 3);
++	return uiomove((caddr_t)&keys, 1, uio);
++}
 +static int
 +xd_op(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 +{
@@ -65,7 +79,7 @@
 +	return x678b_display_row(row) ? 0 : EINVAL;
 +}
 +static const struct cdevsw xd_switch = {
-+	.d_open = xd_op, .d_close = xd_op, .d_read = eno_rdwrt, .d_write = xd_write,
++	.d_open = xd_op, .d_close = xd_op, .d_read = xd_read, .d_write = xd_write,
 +	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset,
 +	.d_select = eno_select, .d_mmap = eno_mmap, .d_strategy = eno_strat,
 +	.d_reserved_1 = eno_getc, .d_reserved_2 = eno_putc,
@@ -75,7 +89,7 @@
  struct mdev {
  	uint64_t        mdBase;         /* base page number (pages are assumed to be 4K). Multiply by 4096 to find actual address */
  	uint32_t        mdSize;         /* size in pages (pages are assumed to be 4K). Multiply by 4096 to find actual size. */
-@@ -701,6 +730,14 @@
+@@ -701,6 +744,15 @@
  	}
  
  	mdev[devid].mdBase = base;                                                      /* Set the base address of ram disk */
@@ -83,7 +97,8 @@
 +	if (devid == 0) {
 +		int xd_major = cdevsw_add(-1, &xd_switch);
 +		if (xd_major >= 0) {
-+			(void)devfs_make_node(makedev(xd_major, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0200, "xdisplay");
++			xd_keypad = ml_io_map(0x10010000, 0x1000);
++			(void)devfs_make_node(makedev(xd_major, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0600, "xdisplay");
 +		}
 +	}
 +#endif
