@@ -1,0 +1,159 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -398,9 +398,27 @@
+ 	return (sum & 0xffffu) == touch_be16(buf + len - 2);
+ }
+ 
+-/* A single polling writer. Keep the last down edge across short taps. */
+-static uint32_t orbit_stats[6];
++/* Orbit v3. A root-only snapshot of 32 transitions on /dev/xdisplay.
++ * The first 6 words are the legacy API. The rest contain version, serial,
++ * monotonic ms, beginnings, peak fingers, active reports, endings, reset
++ * frames, empty frames and low IRQ samples. Each ring slot is four words:
++ * timestamp, contact mask, first and second points (valid | id | y:12 | x:12).
++ * There is one polling writer. Readers never spin waiting on a preempted
++ * writer and must retry EAGAIN. Ring slots are indexed by (serial - 1) & 31.
++ */
++static uint32_t orbit_stats[144], orbit_generation;
+ void orbit_input(uint32_t *);
++int orbit_history(uint32_t *);
++
++static uint32_t
++orbit_time_ms(void)
++{
++	clock_sec_t sec;
++	clock_nsec_t ns;
++	clock_get_system_nanotime(&sec, &ns);
++	return (uint32_t)sec * 1000u + (uint32_t)(ns / 1000000u);
++}
++
+ void
+ orbit_input(uint32_t *out)
+ {
+@@ -409,21 +427,68 @@
+ 	}
+ }
+ 
++int
++orbit_history(uint32_t *out)
++{
++	uint32_t before = __atomic_load_n(&orbit_generation, __ATOMIC_ACQUIRE);
++	if (before & 1u) {
++		return EAGAIN;
++	}
++	for (unsigned i = 0; i < 144; i++) {
++		out[i] = __atomic_load_n(&orbit_stats[i], __ATOMIC_ACQUIRE);
++	}
++	out[6] = 0x4f524233u;
++	out[8] = orbit_time_ms();
++	return before == __atomic_load_n(&orbit_generation, __ATOMIC_ACQUIRE) ? 0 : EAGAIN;
++}
++
++static uint32_t
++orbit_point(unsigned mask, const int *x, const int *y)
++{
++	if (!mask) {
++		return 0;
++	}
++	unsigned i = (unsigned)__builtin_ctz(mask);
++	return 0x80000000u | (i << 24) | ((uint32_t)y[i] << 12) | (uint32_t)x[i];
++}
++
+ static void
+ orbit_contact(uint32_t mask, const int *x, const int *y)
+ {
+-	static unsigned seq, last;
+-	unsigned coord = 0;
++	static unsigned count, last, peak, serial, prev_a, prev_b;
++	uint32_t a = orbit_point(mask, x, y);
++	uint32_t b = orbit_point(mask & (mask - 1u), x, y);
+ 	if (mask) {
+-		unsigned i = (unsigned)__builtin_ctz(mask);
+-		coord = 0x80000000u | ((unsigned)y[i] << 12) | (unsigned)x[i];
+-		if (!last) {
+-			seq = (seq + 1) & 255u;
+-			__atomic_store_n(&orbit_stats[1], (coord & 0xffffffu) | (seq << 24), __ATOMIC_RELEASE);
+-		}
++		__atomic_fetch_add(&orbit_stats[11], 1u, __ATOMIC_RELAXED);
++	}
++	if (last == mask && prev_a == a && prev_b == b) {
++		return;
++	}
++	unsigned n = (unsigned)__builtin_popcount(mask);
++	uint32_t timestamp = orbit_time_ms();
++	__atomic_fetch_add(&orbit_generation, 1u, __ATOMIC_ACQ_REL);
++	if (mask && !last) {
++		count++;
++		__atomic_store_n(&orbit_stats[1], (a & 0xffffffu) | (count << 24), __ATOMIC_RELEASE);
++		__atomic_store_n(&orbit_stats[9], count, __ATOMIC_RELEASE);
++	} else if (last && !mask) {
++		__atomic_fetch_add(&orbit_stats[12], 1u, __ATOMIC_RELEASE);
++	}
++	if (n > peak) {
++		peak = n;
++		__atomic_store_n(&orbit_stats[10], peak, __ATOMIC_RELEASE);
+ 	}
+ 	last = mask;
+-	__atomic_store_n(&orbit_stats[0], coord, __ATOMIC_RELEASE);
++	prev_a = a;
++	prev_b = b;
++	unsigned base = 16 + (serial & 31u) * 4;
++	__atomic_store_n(&orbit_stats[base], timestamp, __ATOMIC_RELEASE);
++	__atomic_store_n(&orbit_stats[base + 1], mask, __ATOMIC_RELEASE);
++	__atomic_store_n(&orbit_stats[base + 2], a, __ATOMIC_RELEASE);
++	__atomic_store_n(&orbit_stats[base + 3], b, __ATOMIC_RELEASE);
++	__atomic_store_n(&orbit_stats[7], ++serial, __ATOMIC_RELEASE);
++	__atomic_store_n(&orbit_stats[0], a & 0x80ffffffu, __ATOMIC_RELEASE);
++	__atomic_fetch_add(&orbit_generation, 1u, __ATOMIC_RELEASE);
+ }
+ 
+ static void
+--- a/bsd/dev/sweet_touch_mtk.inc
++++ b/bsd/dev/sweet_touch_mtk.inc
+@@ -198,6 +198,7 @@
+ 	 * state after reset and before its first scan. It is not a transport
+ 	 * error: every finger is released and reading continues. */
+ 	if (report[1] == 0xff && report[2] == 0xff && report[3] == 0xff && report[4] == 0xff) {
++		__atomic_fetch_add(&orbit_stats[13], 1u, __ATOMIC_RELAXED);
+ 		if (reset_frames < 4) {
+ 			reset_frames++;
+ 			printf("SWEET TOUCH: controller reset-state frame %u; contacts released\n",
+@@ -207,6 +208,7 @@
+ 		return 0;
+ 	}
+ 	if (format == 0 && !count) {
++		__atomic_fetch_add(&orbit_stats[14], 1u, __ATOMIC_RELAXED);
+ 		touch_report(0, x, y);
+ 		return 0;
+ 	}
+@@ -352,6 +354,9 @@
+ 		 * so sampling its level can miss a short pulse and with it the start
+ 		 * of a contact or a whole brief tap. The transfer sleeps, so an idle
+ 		 * read does not spin a core. */
++		if (!sweet_input_pin_high(mt.gpio, 9)) {
++			__atomic_fetch_add(&orbit_stats[15], 1u, __ATOMIC_RELAXED);
++		}
+ 		error = mtk_touch_report();
+ 		if (!error) {
+ 			__atomic_fetch_add(&orbit_stats[4], 1u, __ATOMIC_RELAXED);
+--- a/bsd/dev/memdev.c
++++ b/bsd/dev/memdev.c
+@@ -164,9 +164,18 @@
+ static vm_offset_t xd_keypad;
+ extern void sweet_touch_init(void);
+ extern void orbit_input(uint32_t *);
++extern int orbit_history(uint32_t *);
+ static int
+ xd_read(__unused dev_t dev, struct uio *uio, __unused int flags)
+ {
++	if (uio_resid(uio) == 576) {
++		uint32_t history[144];
++		int err = orbit_history(history);
++		if (err) {
++			return err;
++		}
++		return uiomove((caddr_t)history, (int)sizeof(history), uio);
++	}
+ 	if (uio_resid(uio) == 24) {
+ 		uint32_t report[6] = {0};
+ 		orbit_input(report);
