@@ -1,0 +1,137 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -407,6 +407,17 @@
+  * writer and must retry EAGAIN. Ring slots are indexed by (serial - 1) & 31.
+  */
+ static uint32_t orbit_stats[144], orbit_generation;
++/* DMA completed, unchanged buffer, FF header, FIFO samples, FIFO FF,
++ * FIFO errors, FIFO selected, and truncated reports. No coordinates. */
++static uint32_t orbit_wire[8];
++void orbit_wire_read(uint32_t *);
++void
++orbit_wire_read(uint32_t *out)
++{
++	for (unsigned i = 0; i < 8; i++) {
++		out[i] = __atomic_load_n(&orbit_wire[i], __ATOMIC_RELAXED);
++	}
++}
+ void orbit_input(uint32_t *);
+ int orbit_history(uint32_t *);
+ 
+--- a/bsd/dev/sweet_touch_mtk.inc
++++ b/bsd/dev/sweet_touch_mtk.inc
+@@ -121,7 +121,7 @@
+ 	mtki_write(MTKI_CONTROL, dma ? 0x033e : 0x003a);
+ 	if (dma) {
+ 		*(uint8_t *)mt.memory = reg;
+-		memset((void *)(mt.memory + MTK_TOUCH_RX_OFFSET), 0xff, length);
++		memset((void *)(mt.memory + MTK_TOUCH_RX_OFFSET), 0xa5, length);
+ 		clean_dcache64(mt.physical, 64, TRUE);
+ 		flush_dcache64(mt.physical + MTK_TOUCH_RX_OFFSET, 64, TRUE);
+ 		sweet_input_write32(mt.dma, 0x00, 0); /* clear DMA status */
+@@ -158,6 +158,16 @@
+ 				}
+ 				flush_dcache64(mt.physical + MTK_TOUCH_RX_OFFSET, 64, TRUE);
+ 				memcpy(buffer, (void *)(mt.memory + MTK_TOUCH_RX_OFFSET), length);
++				unsigned changed = 0;
++				for (unsigned j = 0; j < length; j++) {
++					changed |= (unsigned)buffer[j] ^ 0xa5u;
++				}
++				if (!changed) {
++					__atomic_fetch_add(&orbit_wire[1], 1u, __ATOMIC_RELAXED);
++					mtki_write(MTKI_INTR_STAT, status);
++					return ENODATA;
++				}
++				__atomic_fetch_add(&orbit_wire[0], 1u, __ATOMIC_RELAXED);
+ 			} else {
+ 				for (unsigned j = 0; j < length; j++) {
+ 					buffer[j] = *(volatile uint8_t *)mt.i2c;
+@@ -173,6 +183,61 @@
+ 	return error;
+ }
+ 
++/* Never infer a live controller from an all-FF DMA buffer. The
++ * destination has a separate canary in mtki_read_register. Sample a
++ * short transfer through the controller FIFO during prolonged idle.
++ * Use its two-slot report only if transport failed or it has newer
++ * data while DMA is stuck on FF. Never combine slots from two scans. */
++static int
++mtk_orbit_scan(uint8_t *report)
++{
++	static unsigned idle;
++	int error = mtki_read_register(1, report, MTK_TOUCH_REPORT_LEN);
++	bool stale = error == ENODATA;
++	if (error && !stale) {
++		return error;
++	}
++	bool ff = !stale && report[1] == 255 && report[2] == 255 &&
++	    report[3] == 255 && report[4] == 255;
++	if (!stale && !ff) {
++		idle = 0;
++		return 0;
++	}
++	if (ff) {
++		__atomic_fetch_add(&orbit_wire[2], 1u, __ATOMIC_RELAXED);
++	}
++	if (!stale && (idle++ % 16u) != 0) {
++		return 0;
++	}
++	uint8_t short_report[14];
++	int fifo_error = mtki_read_register(1, short_report, sizeof(short_report));
++	if (fifo_error) {
++		__atomic_fetch_add(&orbit_wire[5], 1u, __ATOMIC_RELAXED);
++		return stale ? fifo_error : 0;
++	}
++	__atomic_fetch_add(&orbit_wire[3], 1u, __ATOMIC_RELAXED);
++	bool fifo_ff = short_report[1] == 255 && short_report[2] == 255 &&
++	    short_report[3] == 255 && short_report[4] == 255;
++	if (fifo_ff) {
++		__atomic_fetch_add(&orbit_wire[4], 1u, __ATOMIC_RELAXED);
++	}
++	if (stale || !fifo_ff) {
++		__atomic_fetch_add(&orbit_wire[6], 1u, __ATOMIC_RELAXED);
++		if (!fifo_ff) {
++			idle = 0;
++		}
++		/* If a transfer only covered two records, never invent a
++		 * third contact or a release. Drop truncated scans explicitly. */
++		if (!fifo_ff && (short_report[1] & 15u) > 2) {
++			__atomic_fetch_add(&orbit_wire[7], 1u, __ATOMIC_RELAXED);
++			return EIO;
++		}
++		memset(report, 255, MTK_TOUCH_REPORT_LEN);
++		memcpy(report, short_report, sizeof(short_report));
++	}
++	return 0;
++}
++
+ static int
+ mtk_touch_report(void)
+ {
+@@ -180,7 +245,7 @@
+ 	int x[TOUCH_MAX] = {0}, y[TOUCH_MAX] = {0};
+ 	uint32_t mask = 0;
+ 	static unsigned reset_frames;
+-	int error = mtki_read_register(1, report, sizeof(report));
++	int error = mtk_orbit_scan(report);
+ 	if (error) {
+ 		return error;
+ 	}
+--- a/bsd/dev/memdev.c
++++ b/bsd/dev/memdev.c
+@@ -165,9 +165,15 @@
+ extern void sweet_touch_init(void);
+ extern void orbit_input(uint32_t *);
+ extern int orbit_history(uint32_t *);
++extern void orbit_wire_read(uint32_t *);
+ static int
+ xd_read(__unused dev_t dev, struct uio *uio, __unused int flags)
+ {
++	if (uio_resid(uio) == 32) {
++		uint32_t counts[8];
++		orbit_wire_read(counts);
++		return uiomove((caddr_t)counts, (int)sizeof(counts), uio);
++	}
+ 	if (uio_resid(uio) == 576) {
+ 		uint32_t history[144];
+ 		int err = orbit_history(history);
